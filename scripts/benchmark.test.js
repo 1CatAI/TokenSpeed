@@ -6,7 +6,7 @@ const { once } = require('node:events');
 const { setTimeout: sleep } = require('node:timers/promises');
 const { test } = require('node:test');
 const { runInNewContext } = require('node:vm');
-const { normalizeConfig, overlappingDecode, runBenchmark } = require('../lib/bench');
+const { laneResult, normalizeConfig, overlappingDecode, peakRate, runBenchmark } = require('../lib/bench');
 const { streamRequest } = require('../lib/client');
 const { buildBrowserBundle } = require('../lib/browser-bundle');
 
@@ -127,12 +127,20 @@ test('missing and final-only usage produce different available metrics', async (
     assert.equal(s.prefill.throughput, null);
     assert.equal(s.prefill.totalTokens, null);
     assert.equal(s.single.peak, null);
-    assert.equal(s.single.speed, null);
+    assert.equal(s.single.continuousUsage, false);
+    assert.equal(s.single.speedExact, false);
+    assert.ok(s.single.speed > 0);
+    assert.equal(s.single.decodeTokens, 31);
     assert.ok(s.single.e2eSpeed > 0);
     assert.equal(s.decode.totalTokens, 64);
     assert.ok(s.decode.throughput > 0);
     assert.equal(s.decode.overlap, null);
-    assert.equal(s.decode.avgSpeed, null);
+    assert.equal(s.decode.overlapReason, 'no_continuous_usage');
+    assert.equal(s.decode.continuousUsage, false);
+    assert.equal(s.decode.speedExact, false);
+    assert.ok(s.decode.avgSpeed > 0);
+    assert.ok(s.decode.activeDecodeThroughput > 0);
+    assert.ok(s.decode.sumLaneSpeed > 0);
     assert.equal(s.decode.cacheHitRate, null);
   });
 });
@@ -263,5 +271,175 @@ test('the browser bundle lists models and completes a benchmark over loopback fe
       assert.equal(options.redirect, 'error');
       assert.equal(options.targetAddressSpace, 'loopback');
     }
+  });
+});
+
+test('final empty-delta EOS usage chunk extends marks while duplicate trailing usage does not', async () => {
+  await withUpstream(async (_, send) => {
+    openAIChunk(send, 1);
+    await sleep(60);
+    openAIChunk(send, 4);
+    await sleep(40);
+    // Final EOS token carries empty content delta and increments completion_tokens to 5.
+    send({ choices: [{ delta: { content: '' }, finish_reason: 'stop' }], usage: { prompt_tokens: 20, completion_tokens: 5 } });
+    await sleep(120);
+    // Duplicate trailing summary chunk with unchanged completion_tokens must not stretch decode duration.
+    send({ choices: [], usage: { prompt_tokens: 20, completion_tokens: 5 } });
+    send('[DONE]');
+  }, async (baseUrl) => {
+    const r = await streamRequest(normalizeConfig({ baseUrl, model: 'fixture' }), { system: 's', user: 'u', maxTokens: 16 });
+    assert.equal(r.ok, true);
+    assert.equal(r.completionTokens, 5);
+    assert.deepEqual(r.marks.map((m) => m[1]), [1, 4, 5]);
+    assert.equal(r.gaps.length, 1);
+    const out = laneResult(0, r);
+    assert.equal(out.speedExact, true);
+    assert.equal(out.decodeTokens, 4);
+    assert.ok(out.decodeDurationMs >= 80 && out.decodeDurationMs < 180);
+    assert.ok(Math.abs(out.speed - 4 / (out.decodeDurationMs / 1000)) < 1e-9);
+  });
+});
+
+test('MTP multi-token first delta and same-ms batched SSE events compute exact decode speed', () => {
+  const mtp = laneResult(0, {
+    ok: true,
+    error: null,
+    tStart: 0,
+    tEnd: 650,
+    tLastUsage: 600,
+    promptTokens: 100,
+    completionTokens: 24,
+    cachedTokens: 0,
+    finishReason: 'stop',
+    gaps: [500],
+    marks: [[100, 4], [600, 24]],
+  });
+  assert.equal(mtp.speedExact, true);
+  assert.equal(mtp.decodeTokens, 20);
+  assert.equal(mtp.speed, 40);
+
+  const batched = laneResult(1, {
+    ok: true,
+    error: null,
+    tStart: 0,
+    tEnd: 1120,
+    tLastUsage: 1100,
+    promptTokens: 100,
+    completionTokens: 23,
+    cachedTokens: 0,
+    finishReason: 'length',
+    gaps: [0, 0, 1000],
+    marks: [[100, 1], [100, 2], [100, 3], [1100, 23]],
+  });
+  assert.equal(batched.speedExact, true);
+  assert.equal(batched.decodeTokens, 20);
+  assert.equal(batched.speed, 20);
+  assert.equal(peakRate([[0, 1], [0, 2], [0, 3], [500, 10], [2000, 40]]), 18.5);
+});
+
+test('prefill distinguishes effective, uncached compute, and net-of-ping throughput', async () => {
+  await withUpstream(async (req, send) => {
+    const system = req.messages[0].content;
+    if (system.includes('<material>')) {
+      await sleep(80);
+      openAIChunk(send, 1);
+      openAIFinish(send, {
+        prompt_tokens: 2000,
+        completion_tokens: 1,
+        prompt_tokens_details: { cached_tokens: 1500 },
+      });
+    } else {
+      await sleep(10);
+      openAIChunk(send, 1);
+      openAIFinish(send, { prompt_tokens: system.length, completion_tokens: 1 });
+    }
+  }, async (baseUrl) => {
+    const s = await run(baseUrl, { runSingle: false, runDecode: false });
+    assert.equal(s.prefill.totalTokens, 4000);
+    assert.equal(s.prefill.cachedTokens, 3000);
+    assert.equal(s.prefill.uncachedTokens, 1000);
+    assert.equal(s.prefill.cacheHitRate, 0.75);
+    assert.ok(Math.abs(s.prefill.uncachedThroughput - s.prefill.throughput * 0.25) < 1e-9);
+    assert.ok(s.prefill.netThroughput > s.prefill.throughput);
+    assert.ok(s.prefill.netAvgSpeed > s.prefill.avgSpeed);
+  });
+});
+
+test('concurrent decode separates overlap, active decode, sum of lanes, E2E, early-EOS, and ignore_eos', async () => {
+  const seenIgnoreEos = [];
+  await withUpstream(async (req, send) => {
+    seenIgnoreEos.push({ maxTokens: req.max_tokens, ignoreEos: req.ignore_eos });
+    const system = req.messages[0].content;
+    if (req.max_tokens === 1) {
+      openAIChunk(send, 1);
+      openAIFinish(send, { prompt_tokens: 1000, completion_tokens: 1, prompt_tokens_details: { cached_tokens: 0 } });
+      return;
+    }
+    const shortLane = system.includes('Python 题库');
+    await sleep(shortLane ? 60 : 80);
+    openAIChunk(send, 1);
+    const steps = shortLane ? 4 : 14;
+    for (let step = 1; step <= steps; step++) {
+      await sleep(40);
+      openAIChunk(send, 1 + step * 5);
+    }
+    const finalTokens = 1 + steps * 5;
+    send({ choices: [{ delta: {}, finish_reason: shortLane ? 'stop' : 'length' }] });
+    send({
+      choices: [],
+      usage: { prompt_tokens: 1000, completion_tokens: finalTokens, prompt_tokens_details: { cached_tokens: 800 } },
+    });
+    send('[DONE]');
+  }, async (baseUrl) => {
+    const s = await run(baseUrl, { runPrefill: false, runSingle: false, ignoreEos: false });
+    assert.equal(s.decode.ignoreEos, false);
+    assert.equal(s.decode.minTokens, 21);
+    assert.equal(s.decode.maxTokens, 71);
+    assert.equal(s.decode.earlyEosLanes, 1);
+    assert.ok(s.decode.overlap.throughput > s.decode.activeDecodeThroughput);
+    assert.ok(s.decode.activeDecodeThroughput > s.decode.throughput);
+    assert.ok(s.decode.sumLaneSpeed > s.decode.activeDecodeThroughput);
+    assert.ok(s.decode.tailOverlapRatio > 0 && s.decode.tailOverlapRatio < 0.5);
+    assert.equal(s.decode.cacheHitRate, 0.8);
+    assert.ok(seenIgnoreEos.every((x) => x.ignoreEos === undefined));
+  });
+
+  // Also test non-overlapping lanes (fast lane finishes before slow lane's TTFT) + ignore_eos forwarding.
+  const ignoreEosRequests = [];
+  await withUpstream(async (req, send) => {
+    ignoreEosRequests.push({ maxTokens: req.max_tokens, ignoreEos: req.ignore_eos });
+    if (req.max_tokens === 1) {
+      openAIChunk(send, 1);
+      openAIFinish(send, { prompt_tokens: 500, completion_tokens: 1 });
+      return;
+    }
+    const slow = req.messages[0].content.includes('前端移植题库');
+    if (slow) {
+      await sleep(180);
+      openAIChunk(send, 1);
+      await sleep(80);
+      openAIChunk(send, 17);
+      send({ choices: [{ delta: {}, finish_reason: 'length' }] });
+      send({ choices: [], usage: { prompt_tokens: 500, completion_tokens: 17 } });
+      send('[DONE]');
+    } else {
+      await sleep(10);
+      openAIChunk(send, 1);
+      await sleep(60);
+      openAIChunk(send, 17);
+      send({ choices: [{ delta: {}, finish_reason: 'length' }] });
+      send({ choices: [], usage: { prompt_tokens: 500, completion_tokens: 17 } });
+      send('[DONE]');
+    }
+  }, async (baseUrl) => {
+    const s = await run(baseUrl, { runPrefill: false, runSingle: false, ignoreEos: true });
+    assert.equal(s.decode.ignoreEos, true);
+    assert.equal(s.decode.earlyEosLanes, 0);
+    assert.equal(s.decode.overlap, null);
+    assert.equal(s.decode.overlapReason, 'no_overlap_window');
+    assert.ok(s.decode.activeDecodeThroughput > 0);
+    assert.ok(s.decode.sumLaneSpeed > 0);
+    assert.ok(ignoreEosRequests.filter((x) => x.maxTokens === 1).every((x) => x.ignoreEos === undefined));
+    assert.ok(ignoreEosRequests.filter((x) => x.maxTokens > 1).every((x) => x.ignoreEos === true));
   });
 });

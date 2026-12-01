@@ -976,7 +976,7 @@
     V.n = ev.n;
     $('#scT').textContent = '多路实时估算';
     $('#liveT').textContent = '实时输出';
-    $('#liveS').textContent = `${ev.n} 路 · 不同领域 · 每路最多 ${fmt(ev.maxTokens, 0)} tokens，全部写完出结果`;
+    $('#liveS').textContent = `${ev.n} 路 · 不同领域 · 每路最多 ${fmt(ev.maxTokens, 0)} tokens${S.cfg?.ignoreEos ? ' · ignore_eos' : ''}，全部写完出结果`;
     buildLanes(
       ev.lanes.map((l) => ({ i: l.i, domain: l.domain, sub: l.reuse ? `前缀复用「${l.doc}」` : `资料「${l.doc}」` })),
       false
@@ -1095,7 +1095,12 @@
     SFX.boom();
     $('#btnEndDecode').hidden = true;
     $('#gK').textContent = `${ev.n} 路同时解码`;
-    html($('#gSub'), ev.overlap ? `共同解码窗口 ${fmtS(ev.overlap.windowMs)}` : '需要共同解码窗口和逐块累计用量');
+    const overlapHint = ev.overlap
+      ? `共同解码窗口 ${fmtS(ev.overlap.windowMs)}`
+      : ev.overlapReason === 'no_overlap_window'
+        ? '无共同解码窗口（快路先于慢路首包结束）'
+        : '需要共同解码窗口和逐块累计用量';
+    html($('#gSub'), overlapHint);
     setStep('decode', 'done', fmt(V.rate, 1), 'tok/s');
     const best = ev.lanes.filter((l) => l.ok && l.speed).sort((a, b) => b.speed - a.speed)[0];
     if (best && V.lanes[best.i]) {
@@ -1221,7 +1226,14 @@
     if (ping) tiles.push(['响应延迟', fmt(ping.min, 0), 'ms', 'z1', '']);
     if (p) tiles.push(['读取速度', fmt(p.throughput, 1), p.throughput == null ? '整轮输入用量不完整' : 'tok/s · 首包前有效输入吞吐', 'z2', '']);
     if (s) tiles.push(['单发峰值', fmt(s.peak, 1), s.peak == null ? '需逐块用量与完整 2 秒窗口' : 'tok/s · 固定 2 秒窗口', 'z3', 'light']);
-    if (d) tiles.push([`${d.n} 路同时解码`, fmt(d.overlap?.throughput, 1), d.overlap ? `tok/s · 共同窗口 ${fmtS(d.overlap.windowMs)}` : '需要共同窗口和逐块用量', 'c1', 'light']);
+    if (d) {
+      const dSub = d.overlap
+        ? `tok/s · 共同窗口 ${fmtS(d.overlap.windowMs)}`
+        : d.overlapReason === 'no_overlap_window'
+          ? '无共同窗口（快路早于慢路首包结束）'
+          : '需要共同窗口和逐块用量';
+      tiles.push([`${d.n} 路同时解码`, fmt(d.overlap?.throughput, 1), dSub, 'c1', 'light']);
+    }
     const [ri, rname] = mainRating();
     const best = bestOf(cfg);
     let sub = '';
@@ -1235,6 +1247,10 @@
     const parts = [];
     if (s?.byUser || d?.byUser) parts.push('生成阶段提前结束');
     if (d?.overlap) parts.push(`${d.n} 路共同解码期间共输出 <b>${fmt(d.overlap.tokens, 0)}</b> tokens`);
+    else if (d?.activeDecodeThroughput != null) parts.push(`纯解码阶段聚合吞吐 <b>${fmt(d.activeDecodeThroughput, 1)}</b> tok/s`);
+    if (d && !d.ignoreEos && d.earlyEosLanes > 0 && d.minTokens != null && d.maxTokens > 0 && d.minTokens < d.maxTokens * 0.7) {
+      parts.push(`各路长度差异较大（${fmt(d.minTokens, 0)}–${fmt(d.maxTokens, 0)} tokens），尾路拉低整轮均值`);
+    }
     if (p) parts.push(`读取测试平均首包 <b>${fmtS(p.ttft.avg)}</b>`);
     if (d && d.cacheHitRate != null) parts.push(`前缀缓存命中 ${(d.cacheHitRate * 100).toFixed(0)}%`);
     if (S.error && S.error !== '已停止') parts.push(`<span class="err">测试未全部完成：${esc(S.error)}</span>`);
@@ -1264,23 +1280,51 @@
       r('读取 完成路数', `${p.ok} / ${p.ok + p.failed}`);
       r('每路输入用量范围', p.minPromptTokens == null ? '不可用' : `${fmt(p.minPromptTokens, 0)}–${fmt(p.maxPromptTokens, 0)} tokens`);
       r('读取 有效输入吞吐（含缓存）', fmtRate(p.throughput));
-      r('读取 已命中缓存', p.cachedTokens == null ? '不可用' : `${fmt(p.cachedTokens, 0)} tokens`);
+      if (p.cachedTokens > 0) r('读取 新计算输入吞吐（去缓存）', fmtRate(p.uncachedThroughput));
+      if (p.netThroughput != null && ping) r('读取 扣除延迟输入吞吐', `${fmtRate(p.netThroughput)}（扣 ${fmt(ping.min, 0)} ms）`);
+      r(
+        '读取 已命中缓存',
+        p.cachedTokens == null
+          ? '不可用'
+          : `${fmt(p.cachedTokens, 0)} tokens${p.cacheHitRate > 0 ? `（${(p.cacheHitRate * 100).toFixed(1)}%）` : ''}`
+      );
       r('读取 单路平均（含排队）', fmtRate(p.avgSpeed));
       r('读取 首包平均 / 最慢', `${fmtS(p.ttft.avg)} / ${fmtS(p.ttft.max)}`);
       if (p.failed) r('读取失败', `${p.failed} 路`, 'err');
     }
     if (s) {
       r('单发 峰值（固定 2 秒）', fmtRate(s.peak));
-      r('单发 解码平均', fmtRate(s.speed));
+      r('单发 解码平均', s.speed == null ? '不可用' : `${fmtRate(s.speed)}${s.speedExact === false ? '（末包推算）' : ''}`);
       r('单发 端到端输出吞吐', fmtRate(s.e2eSpeed));
       r('单发 首包 / 输出用量', `${fmtS(s.ttft)} / ${fmt(s.tokens, 0)} tokens`);
       if (s.chunkGap) r('单发 输出块间隔 P50 / P99', `${fmt(s.chunkGap.p50, 1)} / ${fmt(s.chunkGap.p99, 1)} 毫秒`);
     }
     if (d) {
-      r(`${d.n} 路同时解码吞吐`, fmtRate(d.overlap?.throughput));
-      if (d.overlap) r('共同解码窗口 / 输出量', `${fmtS(d.overlap.windowMs)} / ${fmt(d.overlap.tokens, 0)} tokens`);
-      r('并发 端到端输出吞吐', fmtRate(d.throughput));
-      r('各路解码速率平均（最慢~最快）', d.avgSpeed == null ? '不可用' : `${fmtRate(d.avgSpeed)}（${fmt(d.minSpeed, 1)}–${fmt(d.maxSpeed, 1)}）`);
+      r(`${d.n} 路同时解码吞吐（共同窗口）`, fmtRate(d.overlap?.throughput));
+      if (d.overlap) {
+        const ratio = d.tailOverlapRatio != null ? ` · 占解码期 ${(d.tailOverlapRatio * 100).toFixed(0)}%` : '';
+        r('共同解码窗口 / 输出量', `${fmtS(d.overlap.windowMs)} / ${fmt(d.overlap.tokens, 0)} tokens${ratio}`);
+      } else if (d.overlapReason) {
+        r('共同解码窗口', d.overlapReason === 'no_overlap_window' ? '无重叠（快路早于慢路首包结束）' : '上游未返回逐块累计用量');
+      }
+      r(
+        '并发 纯解码总吞吐（去首包等待）',
+        d.activeDecodeThroughput == null
+          ? '不可用'
+          : `${fmtRate(d.activeDecodeThroughput)}（${fmtS(d.activeDecodeWindowMs)}）`
+      );
+      r('并发 各路纯解码速度之和', fmtRate(d.sumLaneSpeed));
+      r('并发 端到端输出吞吐（含首包与尾路）', fmtRate(d.throughput));
+      r(
+        '各路解码速率平均（最慢~最快）',
+        d.avgSpeed == null
+          ? '不可用'
+          : `${fmtRate(d.avgSpeed)}（${fmt(d.minSpeed, 1)}–${fmt(d.maxSpeed, 1)}）${d.speedExact === false ? '（末包推算）' : ''}`
+      );
+      if (d.minTokens != null && d.maxTokens != null) {
+        const eosNote = d.ignoreEos ? 'ignore_eos 开' : `${d.earlyEosLanes ?? 0} 路自然结束`;
+        r('各路输出长度范围（早停状态）', `${fmt(d.minTokens, 0)}–${fmt(d.maxTokens, 0)} tokens（${eosNote}）`);
+      }
       r('并发 平均首包', fmtS(d.ttft && d.ttft.avg));
       r('缓存命中率', d.cacheHitRate != null ? `${(d.cacheHitRate * 100).toFixed(1)}%` : '服务未返回');
       if (d.chunkGap) r('并发 输出块间隔 P50 / P99', `${fmt(d.chunkGap.p50, 1)} / ${fmt(d.chunkGap.p99, 1)} 毫秒`);
@@ -1316,10 +1360,18 @@
     const { ping, prefill: p, single: s, decode: d, cfg } = S;
     const L = [`【TokenSpeed 大模型 API 测速】`, `模型：${cfg.model}（${host(cfg.baseUrl)}）`];
     if (ping) L.push(`响应延迟：${fmt(ping.min, 0)} 毫秒`);
-    if (p) L.push(`首包前有效输入吞吐：${fmtRate(p.throughput)}`);
-    if (s) L.push(`单发 2 秒峰值：${fmtRate(s.peak)}，解码平均 ${fmtRate(s.speed)}，端到端吞吐 ${fmtRate(s.e2eSpeed)}${s.byUser ? '（提前结束）' : ''}`);
+    if (p) {
+      L.push(
+        `首包前有效输入吞吐：${fmtRate(p.throughput)}` +
+          (p.cachedTokens > 0 ? `（新计算 ${fmtRate(p.uncachedThroughput)}，命中缓存 ${fmt(p.cachedTokens, 0)} tokens）` : '')
+      );
+    }
+    if (s) L.push(`单发 2 秒峰值：${fmtRate(s.peak)}，解码平均 ${fmtRate(s.speed)}${s.speedExact === false ? '（末包推算）' : ''}，端到端吞吐 ${fmtRate(s.e2eSpeed)}${s.byUser ? '（提前结束）' : ''}`);
     if (d) {
       L.push(`${d.n} 路同时解码：${fmtRate(d.overlap?.throughput)}${d.overlap ? `（共同窗口 ${fmtS(d.overlap.windowMs)}）` : ''}`);
+      if (d.activeDecodeThroughput != null) {
+        L.push(`并发纯解码吞吐（去首包等待）：${fmtRate(d.activeDecodeThroughput)}，各路纯解码之和 ${fmtRate(d.sumLaneSpeed)}`);
+      }
       L.push(`整轮端到端输出吞吐：${fmtRate(d.throughput)}${d.byUser ? '（提前结束）' : ''}`);
     }
     return L.join('\n');
